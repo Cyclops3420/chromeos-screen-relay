@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chromebook Screen Sender</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --card: #181c26;
+      --border: #2a3142;
+      --text: #eef1f7;
+      --muted: #98a2b3;
+      --accent: #4f8cff;
+      --accent-hover: #3b78eb;
+      --danger: #e5484d;
+      --ok: #30a46c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.35);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 1.35rem;
+    }
+    p {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 0.92rem;
+      line-height: 1.45;
+    }
+    label {
+      display: block;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    input {
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d1017;
+      color: var(--text);
+      font-size: 1.05rem;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 11px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--accent);
+      transition: background 0.15s ease;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary {
+      background: #272e3f;
+    }
+    button.secondary:hover:not(:disabled) { background: #323b50; }
+    button.danger {
+      background: var(--danger);
+      width: 100%;
+    }
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .actions button { flex: 1; }
+    .status {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #111520;
+      border: 1px solid var(--border);
+      font-size: 0.88rem;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #667085;
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.wait { background: #f5a623; }
+    .dot.err { background: var(--danger); }
+    video {
+      width: 100%;
+      margin-top: 14px;
+      border-radius: 8px;
+      background: #000;
+      border: 1px solid var(--border);
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Chromebook Screen Sender</h1>
+    <p>Enter a room code (or use the generated one), then click <strong>Start Screen Share</strong> and open the same room code in your PC's <code>localhost</code> viewer.</p>
+
+    <label for="room">Room Code</label>
+    <div class="row">
+      <input id="room" maxlength="12" autocomplete="off" />
+      <button id="regenBtn" class="secondary" type="button">New</button>
+    </div>
+
+    <div class="actions">
+      <button id="startBtn" type="button">Start Screen Share</button>
+      <button id="stopBtn" class="danger" type="button" disabled>Stop</button>
+    </div>
+
+    <div class="status">
+      <span id="dot" class="dot"></span>
+      <span id="statusText">Idle — ready to share</span>
+    </div>
+
+    <video id="preview" autoplay muted playsinline></video>
+  </main>
+
+  <script>
+    const roomInput = document.getElementById("room");
+    const regenBtn = document.getElementById("regenBtn");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const statusText = document.getElementById("statusText");
+    const dot = document.getElementById("dot");
+    const preview = document.getElementById("preview");
+
+    let ws = null;
+    let pc = null;
+    let localStream = null;
+
+    function randomCode() {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      let out = "";
+      for (let i = 0; i < 6; i++) out += chars[Math.floor(Math.random() * chars.length)];
+      return out;
+    }
+
+    roomInput.value = randomCode();
+    regenBtn.addEventListener("click", () => {
+      if (!localStream) roomInput.value = randomCode();
+    });
+
+    function setStatus(text, state = "") {
+      statusText.textContent = text;
+      dot.className = "dot" + (state ? " " + state : "");
+    }
+
+    function wsUrl() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      return `${proto}//${location.host}`;
+    }
+
+    async function createPeerAndOffer() {
+      if (pc) pc.close();
+      pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: "stun:stun.l.google.com:19302" },
+          { urls: "stun:stun1.l.google.com:19302" }
+        ]
+      });
+
+      for (const track of localStream.getTracks()) {
+        pc.addTrack(track, localStream);
+      }
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "ice-candidate", candidate: e.candidate }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (!pc) return;
+        if (pc.connectionState === "connected") {
+          setStatus("Streaming live to PC viewer", "ok");
+        } else if (pc.connectionState === "connecting") {
+          setStatus("Connecting to PC viewer...", "wait");
+        } else if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+          setStatus("Viewer disconnected — waiting to reconnect", "wait");
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      ws.send(JSON.stringify({ type: "offer", sdp: pc.localDescription }));
+    }
+
+    startBtn.addEventListener("click", async () => {
+      const room = roomInput.value.trim().toUpperCase();
+      if (!room) {
+        setStatus("Please enter a room code", "err");
+        return;
+      }
+
+      try {
+        setStatus("Waiting for screen share permission...", "wait");
+        localStream = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 60, max: 60 } },
+          audio: true
+        });
+      } catch (err) {
+        setStatus("Screen share cancelled or blocked: " + err.message, "err");
+        return;
+      }
+
+      preview.srcObject = localStream;
+      preview.style.display = "block";
+      startBtn.disabled = true;
+      regenBtn.disabled = true;
+      roomInput.disabled = true;
+      stopBtn.disabled = false;
+
+      localStream.getVideoTracks()[0].addEventListener("ended", stopAll);
+
+      ws = new WebSocket(wsUrl());
+      ws.onopen = () => {
+        setStatus(`Waiting for PC viewer in room ${room}...`, "wait");
+        ws.send(JSON.stringify({ type: "join", role: "sender", room }));
+      };
+
+      ws.onmessage = async (event) => {
+        const msg = JSON.parse(event.data);
+        if (msg.type === "joined" && msg.peerConnected) {
+          await createPeerAndOffer();
+        } else if (msg.type === "peer-joined") {
+          await createPeerAndOffer();
+        } else if (msg.type === "answer" && pc) {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        } else if (msg.type === "ice-candidate" && pc && msg.candidate) {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+          } catch {}
+        } else if (msg.type === "peer-left") {
+          setStatus(`PC viewer left — waiting in room ${room}...`, "wait");
+          if (pc) {
+            pc.close();
+            pc = null;
+          }
+        } else if (msg.type === "error") {
+          setStatus(msg.message, "err");
+        }
+      };
+
+      ws.onerror = () => setStatus("WebSocket connection error", "err");
+      ws.onclose = () => {
+        if (localStream) setStatus("Disconnected from signaling server", "err");
+      };
+    });
+
+    function stopAll() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "stop" }));
+        ws.close();
+      }
+      ws = null;
+      if (pc) {
+        pc.close();
+        pc = null;
+      }
+      if (localStream) {
+        for (const t of localStream.getTracks()) t.stop();
+        localStream = null;
+      }
+      preview.srcObject = null;
+      preview.style.display = "none";
+      startBtn.disabled = false;
+      regenBtn.disabled = false;
+      roomInput.disabled = false;
+      stopBtn.disabled = true;
+      setStatus("Idle — ready to share");
+    }
+
+    stopBtn.addEventListener("click", stopAll);
+  </script>
+</body>
+</html>
